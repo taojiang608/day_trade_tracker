@@ -1,134 +1,91 @@
 import axios from 'axios';
 
-// Alpha Vantage — free key at https://www.alphavantage.co/support/#api-key
-// Free tier: 25 requests/day. Sufficient for day-trading a few symbols.
-const AV_BASE = 'https://www.alphavantage.co/query';
-
-export function getApiKey() {
-  return localStorage.getItem('dtt-av-api-key') || '';
-}
-
-export function setApiKey(key) {
-  localStorage.setItem('dtt-av-api-key', key.trim());
-}
-
-function requireKey() {
-  const key = getApiKey();
-  if (!key) throw new Error('API key not set. Please enter your Alpha Vantage API key.');
-  return key;
-}
-
-function handleAVErrors(data) {
-  if (data['Error Message']) {
-    throw new Error('Invalid symbol or API error');
-  }
-  if (data['Note']) {
-    throw new Error('API rate limit reached (25/day). Please wait or use a different key.');
-  }
-  if (data['Information']) {
-    throw new Error('API rate limit reached. Please wait a minute and try again.');
-  }
-}
+// Yahoo Finance via Vite dev proxy (no API key needed).
+// The proxy in vite.config.js rewrites /api/yahoo/* to query2.finance.yahoo.com/*
+// to bypass CORS restrictions in the browser.
+const YAHOO_BASE = '/api/yahoo';
 
 export async function fetchQuote(symbol) {
-  const apikey = requireKey();
-
-  const { data } = await axios.get(AV_BASE, {
-    params: { function: 'GLOBAL_QUOTE', symbol, apikey },
+  const { data } = await axios.get(`${YAHOO_BASE}/v8/finance/chart/${symbol}`, {
+    params: { interval: '1d', range: '2d' },
     timeout: 10000,
   });
 
-  handleAVErrors(data);
-
-  const q = data['Global Quote'];
-  if (!q || !q['05. price']) {
+  const result = data?.chart?.result?.[0];
+  if (!result) {
     throw new Error(`No data found for symbol "${symbol}"`);
   }
 
-  const price = parseFloat(q['05. price']);
-  const prevClose = parseFloat(q['08. previous close']);
-  const change = parseFloat(q['09. change']);
-  const changePercent = parseFloat(q['10. change percent']);
+  const meta = result.meta;
+  const price = meta.regularMarketPrice;
+  const prevClose = meta.chartPreviousClose ?? meta.previousClose;
+  const change = price - prevClose;
+  const changePercent = prevClose ? (change / prevClose) * 100 : 0;
 
   return {
-    symbol: q['01. symbol'],
-    name: q['01. symbol'],
+    symbol: meta.symbol,
+    name: meta.longName || meta.shortName || meta.symbol,
     price,
-    open: parseFloat(q['02. open']),
-    high: parseFloat(q['03. high']),
-    low: parseFloat(q['04. low']),
+    open: meta.regularMarketDayHigh != null ? result.indicators?.quote?.[0]?.open?.slice(-1)[0] ?? price : price,
+    high: meta.regularMarketDayHigh ?? price,
+    low: meta.regularMarketDayLow ?? price,
     previousClose: prevClose,
     change,
     changePercent,
-    volume: parseInt(q['06. volume'], 10),
-    exchange: 'US',
-    timestamp: q['07. latest trading day'],
+    volume: meta.regularMarketVolume ?? 0,
+    exchange: meta.fullExchangeName || meta.exchangeName || 'US',
+    timestamp: new Date(meta.regularMarketTime * 1000).toISOString(),
   };
 }
 
 export async function fetchIntraday(symbol) {
-  const apikey = requireKey();
-
-  const { data } = await axios.get(AV_BASE, {
-    params: {
-      function: 'TIME_SERIES_INTRADAY',
-      symbol,
-      interval: '5min',
-      outputsize: 'full',
-      apikey,
-    },
-    timeout: 12000,
+  const { data } = await axios.get(`${YAHOO_BASE}/v8/finance/chart/${symbol}`, {
+    params: { interval: '5m', range: '1d', includePrePost: false },
+    timeout: 10000,
   });
 
-  handleAVErrors(data);
-
-  const timeSeries = data['Time Series (5min)'];
-  if (!timeSeries) {
+  const result = data?.chart?.result?.[0];
+  if (!result || !result.timestamp || result.timestamp.length === 0) {
     throw new Error('No intraday data available. Market may be closed.');
   }
 
-  // Get only today's data points
-  const entries = Object.entries(timeSeries);
-  if (entries.length === 0) {
-    throw new Error('No intraday data available');
-  }
+  const timestamps = result.timestamp;
+  const quote = result.indicators.quote[0];
 
-  const todayDate = entries[0][0].split(' ')[0];
-
-  return entries
-    .filter(([datetime]) => datetime.startsWith(todayDate))
-    .map(([datetime, values]) => ({
-      time: datetime.split(' ')[1],
-      price: parseFloat(values['4. close']),
-      high: parseFloat(values['2. high']),
-      low: parseFloat(values['3. low']),
-      open: parseFloat(values['1. open']),
-      volume: parseInt(values['5. volume'], 10),
-    }))
-    .reverse();
+  return timestamps
+    .map((ts, i) => {
+      const closePrice = quote.close[i];
+      if (closePrice == null) return null;
+      const date = new Date(ts * 1000);
+      return {
+        time: date.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false }),
+        price: closePrice,
+        high: quote.high[i] ?? closePrice,
+        low: quote.low[i] ?? closePrice,
+        open: quote.open[i] ?? closePrice,
+        volume: quote.volume[i] ?? 0,
+      };
+    })
+    .filter(Boolean);
 }
 
 export async function searchSymbols(query) {
-  const apikey = getApiKey();
-  if (!apikey) return [];
-
   try {
-    const { data } = await axios.get(AV_BASE, {
-      params: { function: 'SYMBOL_SEARCH', keywords: query, apikey },
+    const { data } = await axios.get(`${YAHOO_BASE}/v1/finance/search`, {
+      params: { q: query, quotesCount: 8, newsCount: 0 },
       timeout: 5000,
     });
 
-    const matches = data['bestMatches'];
-    if (!matches) return [];
+    if (!data.quotes) return [];
 
-    return matches
-      .filter((m) => m['4. region'] === 'United States')
+    return data.quotes
+      .filter((q) => q.exchDisp?.includes('NYSE') || q.exchDisp?.includes('NASDAQ') || q.exchDisp?.includes('NMS') || q.exchange === 'NMS' || q.exchange === 'NYQ')
       .slice(0, 6)
-      .map((m) => ({
-        symbol: m['1. symbol'],
-        name: m['2. name'],
-        type: m['3. type'],
-        exchange: m['8. currency'],
+      .map((q) => ({
+        symbol: q.symbol,
+        name: q.shortname || q.longname || q.symbol,
+        type: q.quoteType,
+        exchange: q.exchDisp || q.exchange,
       }));
   } catch {
     return [];

@@ -1,4 +1,3 @@
-import { useState, useCallback } from 'react';
 import Header from './components/Header';
 import StockSearch from './components/StockSearch';
 import StockPrice from './components/StockPrice';
@@ -6,19 +5,11 @@ import PriceChart from './components/PriceChart';
 import PriceAlerts from './components/PriceAlerts';
 import Watchlist from './components/Watchlist';
 import MarketStatus from './components/MarketStatus';
-import ApiKeySetup from './components/ApiKeySetup';
 import { useStockData } from './hooks/useStockData';
 import { useAlerts } from './hooks/useAlerts';
-import { getApiKey, setApiKey } from './utils/api';
 
 function App() {
-  const [apiKey, setApiKeyState] = useState(getApiKey());
   const { symbol, quote, intraday, loading, error, lastUpdated, search, refresh } = useStockData();
-
-  const handleApiKeySave = useCallback((key) => {
-    setApiKey(key);
-    setApiKeyState(key);
-  }, []);
   const {
     upperThreshold,
     setUpperThreshold,
@@ -43,9 +34,6 @@ function App() {
         <Header lastUpdated={lastUpdated} />
 
         <main className="p-4 md:p-6 space-y-5">
-          {/* API Key Setup */}
-          <ApiKeySetup onSave={handleApiKeySave} currentKey={apiKey} />
-
           {/* Search */}
           <StockSearch onSearch={search} loading={loading} />
 
