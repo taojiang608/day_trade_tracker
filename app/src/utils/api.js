@@ -1,62 +1,54 @@
 import axios from 'axios';
 
-// Uses the free Twelve Data API for real-time and intraday stock data.
-// Free tier: 8 requests/minute, 800/day. No API key needed for basic quotes.
-const TWELVE_DATA_BASE = 'https://api.twelvedata.com';
-// Fallback: Alpha Vantage demo key for basic functionality
-const ALPHA_VANTAGE_BASE = 'https://www.alphavantage.co/query';
-const AV_API_KEY = 'demo';
+// Alpha Vantage — free key at https://www.alphavantage.co/support/#api-key
+// Free tier: 25 requests/day. Sufficient for day-trading a few symbols.
+const AV_BASE = 'https://www.alphavantage.co/query';
 
-// Primary: Twelve Data (no key needed for limited use)
-export async function fetchQuote(symbol) {
-  try {
-    const { data } = await axios.get(`${TWELVE_DATA_BASE}/quote`, {
-      params: { symbol, interval: '1min' },
-      timeout: 8000,
-    });
+export function getApiKey() {
+  return localStorage.getItem('dtt-av-api-key') || '';
+}
 
-    if (data.code && data.code !== 200) {
-      throw new Error(data.message || 'API error');
-    }
+export function setApiKey(key) {
+  localStorage.setItem('dtt-av-api-key', key.trim());
+}
 
-    return {
-      symbol: data.symbol,
-      name: data.name,
-      price: parseFloat(data.close),
-      open: parseFloat(data.open),
-      high: parseFloat(data.high),
-      low: parseFloat(data.low),
-      previousClose: parseFloat(data.previous_close),
-      change: parseFloat(data.change),
-      changePercent: parseFloat(data.percent_change),
-      volume: parseInt(data.volume, 10),
-      exchange: data.exchange,
-      timestamp: data.datetime,
-    };
-  } catch (err) {
-    console.warn('Twelve Data failed, trying Alpha Vantage:', err.message);
-    return fetchQuoteAV(symbol);
+function requireKey() {
+  const key = getApiKey();
+  if (!key) throw new Error('API key not set. Please enter your Alpha Vantage API key.');
+  return key;
+}
+
+function handleAVErrors(data) {
+  if (data['Error Message']) {
+    throw new Error('Invalid symbol or API error');
+  }
+  if (data['Note']) {
+    throw new Error('API rate limit reached (25/day). Please wait or use a different key.');
+  }
+  if (data['Information']) {
+    throw new Error('API rate limit reached. Please wait a minute and try again.');
   }
 }
 
-async function fetchQuoteAV(symbol) {
-  const { data } = await axios.get(ALPHA_VANTAGE_BASE, {
-    params: {
-      function: 'GLOBAL_QUOTE',
-      symbol,
-      apikey: AV_API_KEY,
-    },
-    timeout: 8000,
+export async function fetchQuote(symbol) {
+  const apikey = requireKey();
+
+  const { data } = await axios.get(AV_BASE, {
+    params: { function: 'GLOBAL_QUOTE', symbol, apikey },
+    timeout: 10000,
   });
+
+  handleAVErrors(data);
 
   const q = data['Global Quote'];
   if (!q || !q['05. price']) {
-    throw new Error('No data found for this symbol');
+    throw new Error(`No data found for symbol "${symbol}"`);
   }
 
   const price = parseFloat(q['05. price']);
   const prevClose = parseFloat(q['08. previous close']);
-  const change = price - prevClose;
+  const change = parseFloat(q['09. change']);
+  const changePercent = parseFloat(q['10. change percent']);
 
   return {
     symbol: q['01. symbol'],
@@ -67,7 +59,7 @@ async function fetchQuoteAV(symbol) {
     low: parseFloat(q['04. low']),
     previousClose: prevClose,
     change,
-    changePercent: prevClose ? (change / prevClose) * 100 : 0,
+    changePercent,
     volume: parseInt(q['06. volume'], 10),
     exchange: 'US',
     timestamp: q['07. latest trading day'],
@@ -75,58 +67,36 @@ async function fetchQuoteAV(symbol) {
 }
 
 export async function fetchIntraday(symbol) {
-  try {
-    const { data } = await axios.get(`${TWELVE_DATA_BASE}/time_series`, {
-      params: {
-        symbol,
-        interval: '5min',
-        outputsize: 78, // full trading day at 5min intervals
-        format: 'JSON',
-      },
-      timeout: 10000,
-    });
+  const apikey = requireKey();
 
-    if (data.code && data.code !== 200) {
-      throw new Error(data.message || 'API error');
-    }
-
-    if (!data.values || data.values.length === 0) {
-      throw new Error('No intraday data');
-    }
-
-    return data.values
-      .map((point) => ({
-        time: point.datetime.split(' ')[1] || point.datetime,
-        price: parseFloat(point.close),
-        high: parseFloat(point.high),
-        low: parseFloat(point.low),
-        open: parseFloat(point.open),
-        volume: parseInt(point.volume, 10),
-      }))
-      .reverse(); // chronological order
-  } catch (err) {
-    console.warn('Twelve Data intraday failed, trying AV:', err.message);
-    return fetchIntradayAV(symbol);
-  }
-}
-
-async function fetchIntradayAV(symbol) {
-  const { data } = await axios.get(ALPHA_VANTAGE_BASE, {
+  const { data } = await axios.get(AV_BASE, {
     params: {
       function: 'TIME_SERIES_INTRADAY',
       symbol,
       interval: '5min',
-      apikey: AV_API_KEY,
+      outputsize: 'full',
+      apikey,
     },
-    timeout: 10000,
+    timeout: 12000,
   });
+
+  handleAVErrors(data);
 
   const timeSeries = data['Time Series (5min)'];
   if (!timeSeries) {
+    throw new Error('No intraday data available. Market may be closed.');
+  }
+
+  // Get only today's data points
+  const entries = Object.entries(timeSeries);
+  if (entries.length === 0) {
     throw new Error('No intraday data available');
   }
 
-  return Object.entries(timeSeries)
+  const todayDate = entries[0][0].split(' ')[0];
+
+  return entries
+    .filter(([datetime]) => datetime.startsWith(todayDate))
     .map(([datetime, values]) => ({
       time: datetime.split(' ')[1],
       price: parseFloat(values['4. close']),
@@ -139,24 +109,27 @@ async function fetchIntradayAV(symbol) {
 }
 
 export async function searchSymbols(query) {
+  const apikey = getApiKey();
+  if (!apikey) return [];
+
   try {
-    const { data } = await axios.get(`${TWELVE_DATA_BASE}/symbol_search`, {
-      params: { symbol: query, outputsize: 8 },
+    const { data } = await axios.get(AV_BASE, {
+      params: { function: 'SYMBOL_SEARCH', keywords: query, apikey },
       timeout: 5000,
     });
 
-    if (data.data) {
-      return data.data
-        .filter((item) => item.country === 'United States' || item.exchange?.includes('NYSE') || item.exchange?.includes('NASDAQ'))
-        .slice(0, 6)
-        .map((item) => ({
-          symbol: item.symbol,
-          name: item.instrument_name,
-          type: item.instrument_type,
-          exchange: item.exchange,
-        }));
-    }
-    return [];
+    const matches = data['bestMatches'];
+    if (!matches) return [];
+
+    return matches
+      .filter((m) => m['4. region'] === 'United States')
+      .slice(0, 6)
+      .map((m) => ({
+        symbol: m['1. symbol'],
+        name: m['2. name'],
+        type: m['3. type'],
+        exchange: m['8. currency'],
+      }));
   } catch {
     return [];
   }
